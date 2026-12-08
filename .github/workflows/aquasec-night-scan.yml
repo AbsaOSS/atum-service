@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   aquasec-night-scan:
-    uses: AbsaOSS/organizational-workflows/.github/workflows/aquasec-scan.yml@ffcc21b85da05f72c7ae12bf490250f7ee34a7ea
+    uses: AbsaOSS/organizational-workflows/.github/workflows/aquasec-scan.yml@459a9b241f095dd2585029a507fbb1e10d271107
     with:
       dry-run: ${{ inputs.dry-run || false }}
       min-severity: 'high'
