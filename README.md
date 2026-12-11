@@ -202,10 +202,10 @@ and execute the `Checkpoint` operation. A server details are also needed to be c
 
 ### Partitioning
 
-`Atum Partitioning` uniquely defines a particular dataset (or a subset of a dataset, using Sub-Partitions) that we
-want to apply particular metrics on. It's similar to data partitioning in HDFS or Data Lake.
-The order of individual `Partitions` in a given `Partitioning` matters. It's a map-like structure in which the order
-of keys (partition names) matters.
+`Atum Partitioning` is an ordered, composite key/value identity for whatever is being measured. 
+It uniquely defines a particular run, job, dataset, or a subset of a dataset that is being measured.
+
+Note: maybe a better name would be Scope, ControlScope, Subject, or Coordinate.
 
 It's possible to define an additional metadata along with `Partitioning` - as a map-like structure with which
 you can store various attributes associated with a given `Partitioning`, that you can potentially
