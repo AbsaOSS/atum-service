@@ -27,7 +27,7 @@
 # Build via (docker root = project root):
 #
 #   docker build -t absaoss/atum-service:latest \
-#     --build-arg BASE_IMAGE=amazoncorretto:11.0.22 \
+#     --build-arg BASE_IMAGE=amazoncorretto:11.0.33 \
 #     --build-arg BUILD_PROXY=http://my.cool.proxy.here:3128 \
 #     --build-arg SSL=true \
 #     --build-arg LDAP_SSL_CERTS_PATH=certs/ \
@@ -51,7 +51,7 @@
 ARG SSL
 
 # Amazon correto base image
-ARG BASE_IMAGE=amazoncorretto:11.0.22
+ARG BASE_IMAGE=amazoncorretto:11.0.33
 
 # --- Base image part (common for SSL true|false) ---
 FROM $BASE_IMAGE as base
