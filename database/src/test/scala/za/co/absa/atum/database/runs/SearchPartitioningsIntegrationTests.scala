@@ -43,6 +43,10 @@ class SearchPartitioningsIntegrationTests extends DBTestSuite {
       "keys" -> Json.arr(keys.map { case (key, _) => Json.fromString(key) }: _*),
       "keysToValuesMap" -> Json.obj(keys.map { case (key, value) => key -> Json.fromString(value) }: _*)
     )
+    insertPartitioningJson(partitioning, createdBy)
+  }
+
+  private def insertPartitioningJson(partitioning: Json, createdBy: String = author): (Long, Json) = {
     val json = JsonBString(partitioning.noSpaces)
     table("runs.partitionings").insert(add("partitioning", json).add("created_by", createdBy))
     val id: Long = table("runs.partitionings").fieldValue("partitioning", json, "id_partitioning").get.get
@@ -103,6 +107,28 @@ class SearchPartitioningsIntegrationTests extends DBTestSuite {
         assert(row.getBoolean("has_more").contains(hasMore))
       }
       assert(!rows.hasNext)
+    }
+  }
+
+  private def resultIds(search: DBFunction): Seq[Long] = {
+    val ids = scala.collection.mutable.ArrayBuffer.empty[Long]
+    search.execute { rows =>
+      while (rows.hasNext) ids += rows.next().getLong("id").get
+    }
+    ids.toSeq
+  }
+
+  // Exercise alternative planner choices on tiny fixtures, not proof of trigram index use: a full primary-key index
+  // scan is also possible. SearchPartitioningsPerformanceIntegrationTests checks actual function buffer work at scale.
+  private def withAndWithoutSeqScan(body: => Unit): Unit = {
+    body
+    val statement = dbConnection.connection.createStatement()
+    try {
+      statement.execute("SET enable_seqscan = off")
+      body
+    } finally {
+      statement.execute("RESET enable_seqscan")
+      statement.close()
     }
   }
 
@@ -310,6 +336,200 @@ class SearchPartitioningsIntegrationTests extends DBTestSuite {
       Seq(aqueduct1),
       expectedAuthor = "aqueduct"
     )
+  }
+
+  test("Search text with a time window and no keys intersects text, checkpoint activity and author") {
+    val aqueduct1 = insertPartitioningByAuthor("aqueduct", "catalog_path" -> "edla_prod_raw.window_dataset_a")
+    val aqueduct2 = insertPartitioningByAuthor("aqueduct", "catalog_path" -> "edla_prod_raw.window_dataset_b")
+    val unify1 = insertPartitioningByAuthor("unify", "catalog_path" -> "edla_prod_raw.window_dataset_c")
+    val late = insertPartitioningByAuthor("aqueduct", "catalog_path" -> "edla_prod_raw.window_dataset_late")
+    val noCheckpoint = insertPartitioningByAuthor("aqueduct", "catalog_path" -> "edla_prod_raw.window_dataset_none")
+    val unrelated = insertPartitioningByAuthor("aqueduct", "catalog_path" -> "edla_prod_raw.unrelated")
+
+    // several checkpoints of one partitioning must not duplicate it
+    insertCheckpoint(aqueduct1._1, fromTime)
+    insertCheckpoint(aqueduct1._1, fromTime.plusDays(1))
+    insertCheckpoint(aqueduct2._1, fromTime.plusDays(2))
+    insertCheckpoint(unify1._1, fromTime.plusDays(3))
+    insertCheckpoint(late._1, toTime.plusDays(1))
+    insertCheckpoint(unrelated._1, fromTime)
+
+    val text = Some("WINDOW_DATASET")
+    def ids(partitionings: (Long, Json)*): Seq[Long] = partitionings.map(_._1).sorted
+
+    // text + [from, to): only partitionings with a checkpoint in the window (any author)
+    assert(
+      resultIds(query(searchText = text, from = Some(fromTime), to = Some(toTime))) == ids(aqueduct1, aqueduct2, unify1)
+    )
+    // text + from only: the late checkpoint counts too
+    assert(
+      resultIds(query(searchText = text, from = Some(fromTime))) == ids(aqueduct1, aqueduct2, unify1, late)
+    )
+    // text + to only: checkpoints before the bound
+    assert(resultIds(query(searchText = text, to = Some(toTime))) == ids(aqueduct1, aqueduct2, unify1))
+    // text without time bounds also finds partitionings without checkpoints
+    assert(resultIds(query(searchText = text)) == ids(aqueduct1, aqueduct2, unify1, late, noCheckpoint))
+    // author narrows the text + time result
+    assertPage(
+      query(searchText = text, author = Some("aqueduct"), from = Some(fromTime), to = Some(toTime)),
+      Seq(aqueduct1, aqueduct2),
+      expectedAuthor = "aqueduct"
+    )
+    assertPage(
+      query(searchText = text, author = Some("unify"), from = Some(fromTime), to = Some(toTime)),
+      Seq(unify1),
+      expectedAuthor = "unify"
+    )
+    // case-insensitive, and a late-only dataset is not in the window
+    assertPage(
+      query(searchText = Some("window_dataset_a"), from = Some(fromTime), to = Some(toTime)),
+      Seq(aqueduct1),
+      expectedAuthor = "aqueduct"
+    )
+    assertPage(
+      query(searchText = Some("WINDOW_DATASET_LATE"), from = Some(fromTime), to = Some(toTime)),
+      Seq.empty
+    )
+    // underscore is literal, not a LIKE wildcard
+    assertPage(query(searchText = Some("WINDOWXDATASET"), from = Some(fromTime), to = Some(toTime)), Seq.empty)
+    // ordering and pagination
+    assert(
+      resultIds(query(searchText = text, from = Some(fromTime), latestFirst = Some(true))) ==
+        ids(aqueduct1, aqueduct2, unify1, late).reverse
+    )
+    assertPage(
+      query(searchText = text, author = Some("aqueduct"), from = Some(fromTime), limit = Some(2)),
+      Seq(aqueduct1, aqueduct2),
+      hasMore = true,
+      expectedAuthor = "aqueduct"
+    )
+    assertPage(
+      query(searchText = text, author = Some("aqueduct"), from = Some(fromTime), limit = Some(2), offset = Some(2L)),
+      Seq(late),
+      expectedAuthor = "aqueduct"
+    )
+  }
+
+  Seq(
+    ("double quotes", "say \"hi\" there", "say \"hi\"", "say hi there"),
+    ("backslashes", "C:\\data\\file.csv", "data\\file", "C:/data/file.csv"),
+    ("a newline", "line1\nline2", "line1\nline2", "line1 line2"),
+    ("a tab", "col1\tcol2", "col1\tcol2", "col1 col2"),
+    ("a control character", "ctrl\u0001char", "ctrl\u0001char", "ctrlchar"),
+    ("percent and underscore", "100%_done", "100%_done", "100xxdone"),
+    ("Unicode", "caf\u00e9 \u4e2d\u6587", "\u00e9 \u4e2d", "cafe zhongwen"),
+    ("mixed case", "MiXeD CaSe Value", "mixed case value", "mixed value")
+  ).foreach { case (description, value, searchText, decoyValue) =>
+    test(s"Search text with $description matches literally in every text-driven search branch") {
+      val matching = insertPartitioning("special" -> value)
+      val decoy = insertPartitioning("special" -> decoyValue)
+      Seq(matching, decoy).foreach { case (id, _) => insertCheckpoint(id, fromTime) }
+      val keyExistence = Some(JsonBString("""{"special":null}"""))
+      val text = Some(searchText)
+
+      withAndWithoutSeqScan {
+        assertPage(query(searchText = text), Seq(matching))
+        assertPage(query(searchText = text, author = Some(author)), Seq(matching))
+        assertPage(query(searchText = text, from = Some(fromTime), to = Some(toTime)), Seq(matching))
+        assertPage(query(searchText = text, author = Some(author), from = Some(fromTime)), Seq(matching))
+        assertPage(query(keys = keyExistence, searchText = text), Seq(matching))
+        assertPage(
+          query(keys = keyExistence, searchText = text, from = Some(fromTime), to = Some(toTime)),
+          Seq(matching)
+        )
+      }
+    }
+  }
+
+  Seq(
+    ("object", Json.obj("inner" -> Json.fromString("value")), Seq("\"inner\"", "inner\": \"value", "value")),
+    ("array", Json.arr(Json.fromString("quoted"), Json.fromString("path\\file")), Seq("\"quoted\"", "path\\\\file")),
+    ("number", Json.fromInt(12345), Seq("234")),
+    ("boolean", Json.fromBoolean(true), Seq("TRUE"))
+  ).foreach { case (description, value, searchTexts) =>
+    test(s"Search text preserves jsonb_each_text semantics for a stored $description value") {
+      val matching = insertPartitioningJson(
+        Json.obj(
+          "version" -> Json.fromInt(1),
+          "keys" -> Json.arr(Json.fromString("payload"), Json.fromString("group")),
+          "keysToValuesMap" -> Json.obj("payload" -> value, "group" -> Json.fromString("structured"))
+        )
+      )
+      insertPartitioning("payload" -> "unrelated", "group" -> "structured")
+      insertCheckpoint(matching._1, fromTime)
+      val keyExistence = Some(JsonBString("""{"payload":null}"""))
+      val mixedKeys = Some(JsonBString("""{"payload":null,"group":"structured"}"""))
+
+      searchTexts.foreach { searchText =>
+        withAndWithoutSeqScan {
+          val text = Some(searchText)
+          assertPage(query(searchText = text), Seq(matching))
+          assertPage(query(searchText = text, author = Some(author)), Seq(matching))
+          assertPage(query(searchText = text, from = Some(fromTime), to = Some(toTime)), Seq(matching))
+          assertPage(query(keys = keyExistence, searchText = text), Seq(matching))
+          assertPage(query(keys = mixedKeys, exactKeys = Some(true), searchText = text), Seq(matching))
+          assertPage(
+            query(keys = mixedKeys, searchText = text, from = Some(fromTime), to = Some(toTime)),
+            Seq(matching)
+          )
+        }
+      }
+    }
+  }
+
+  test("Search text matches JSON-escaped key names as well as values") {
+    val key = "quoted\"key\\path%_\tname"
+    val matching = insertPartitioning(key -> "value")
+    insertPartitioning("unrelated" -> "value")
+    insertCheckpoint(matching._1, fromTime)
+    val keys = Some(JsonBString(Json.obj(key -> Json.Null).noSpaces))
+
+    withAndWithoutSeqScan {
+      assertPage(query(searchText = Some(key)), Seq(matching))
+      assertPage(query(searchText = Some(key), from = Some(fromTime)), Seq(matching))
+      assertPage(query(keys = keys, exactKeys = Some(true), searchText = Some(key)), Seq(matching))
+    }
+  }
+
+  test("Text searches bind author, key and text literals rather than interpolating them into SQL") {
+    val by = "O'Connor; --"
+    val key = "key' OR TRUE --"
+    val text = "value' OR TRUE --"
+    val matching = insertPartitioningByAuthor(by, key -> text)
+    insertPartitioningByAuthor(by, key -> "unrelated")
+    insertCheckpoint(matching._1, fromTime)
+    val keys = Some(JsonBString(Json.obj(key -> Json.fromString(text)).noSpaces))
+
+    assertPage(query(searchText = Some(text), author = Some(by)), Seq(matching), expectedAuthor = by)
+    assertPage(
+      query(
+        keys = keys,
+        exactKeys = Some(true),
+        searchText = Some(text),
+        author = Some(by),
+        from = Some(fromTime),
+        to = Some(toTime)
+      ),
+      Seq(matching),
+      expectedAuthor = by
+    )
+  }
+
+  test("Search text made of JSON punctuation never matches across keys and values in any search branch") {
+    val partitioning = insertPartitioning("alpha" -> "beta")
+    insertCheckpoint(partitioning._1, fromTime)
+    val keyExistence = Some(JsonBString("""{"alpha":null}"""))
+
+    Seq("\":\"", "\": \"", "alpha\": \"beta", "{\"alpha", "\"}").foreach { punctuation =>
+      val text = Some(punctuation)
+      withAndWithoutSeqScan {
+        assertPage(query(searchText = text), Seq.empty)
+        assertPage(query(searchText = text, author = Some(author)), Seq.empty)
+        assertPage(query(searchText = text, from = Some(fromTime)), Seq.empty)
+        assertPage(query(keys = keyExistence, searchText = text), Seq.empty)
+        assertPage(query(keys = keyExistence, searchText = text, from = Some(fromTime)), Seq.empty)
+      }
+    }
   }
 
   test("Keys and values are exact strings including Unicode, special characters and empty strings") {
@@ -610,9 +830,32 @@ class SearchPartitioningsIntegrationTests extends DBTestSuite {
     )
   }
 
-  test("Indexes: partitionings_created_by_idx and partitionings_keys_to_values_idx exist and are valid") {
+  test("Indexes: created_by, keys-to-values and keys-to-values trigram indexes exist and are valid") {
     assert(hasValidIndex("partitionings_created_by_idx"))
     assert(hasValidIndex("partitionings_keys_to_values_idx"))
+    assert(hasValidIndex("partitionings_keys_to_values_text_trgm_idx"))
+  }
+
+  test("The trigram index is eligible for the serialized keysToValuesMap ILIKE expression") {
+    val statement = dbConnection.connection.createStatement()
+    val plan =
+      try {
+        // the tables of a test database are tiny, so a sequential scan would always win without this
+        statement.execute("SET enable_seqscan = off")
+        val rs = statement.executeQuery(
+          """EXPLAIN SELECT P.id_partitioning
+            |FROM runs.partitionings P
+            |WHERE (P.partitioning -> 'keysToValuesMap')::TEXT ILIKE '%some\_dataset%'""".stripMargin
+        )
+        val lines = scala.collection.mutable.ArrayBuffer.empty[String]
+        while (rs.next()) lines += rs.getString(1)
+        lines.mkString("\n")
+      } finally {
+        statement.execute("RESET enable_seqscan")
+        statement.close()
+      }
+
+    assert(plan.contains("partitionings_keys_to_values_text_trgm_idx"), s"Unexpected plan:\n$plan")
   }
 
   Seq(

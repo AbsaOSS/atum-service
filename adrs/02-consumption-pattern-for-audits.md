@@ -141,23 +141,41 @@ not snapshot isolation**: concurrent inserts or late reports can shift offsets b
 - **Search migrations** ([`V0.10.0.12`](../database/src/main/postgres/runs/V0.10.0.12__partitionings_keys_index.ddl),
   [`V0.10.0.13`](../database/src/main/postgres/runs/V0.10.0.13__checkpoints_start_time_partitioning_index.ddl),
   [`V0.10.0.14`](../database/src/main/postgres/runs/V0.10.0.14__search_partitionings.sql),
-  [`V0.10.0.15`](../database/src/main/postgres/runs/V0.10.0.15__partitionings_created_by_index.ddl)):
+  [`V0.10.0.15`](../database/src/main/postgres/runs/V0.10.0.15__partitionings_created_by_index.ddl),
+  [`V1.0.0.1`](../database/src/main/postgres/runs/V1.0.0.1__add_pg_trgm.ddl),
+  [`V1.0.0.2`](../database/src/main/postgres/runs/V1.0.0.2__partitionings_search_text_trgm_index.ddl),
+  [`V1.0.0.3`](../database/src/main/postgres/runs/V1.0.0.3__search_partitionings_trigram_prefilter.sql)):
     - `partitionings_keys_to_values_idx` uses default `jsonb_ops` GIN on `partitioning -> 'keysToValuesMap'` so one
       index
       serves both `@>` (key/value containment) and `?&` (key existence).
     - `partitionings_created_by_idx` (`V0.10.0.15`) adds a B-tree index on `runs.partitionings (created_by)` for
       standalone `author` queries; `runs.search_partitionings` uses a dedicated static branch for `author` without
-      `keys` or time bounds so cached generic plans keep using this index.
+      `keys`, search text or time bounds so cached generic plans keep using this index.
     - `runs.search_partitionings` splits `i_keys` into non-null pairs (`@> _kv_keys`) and all key names
       (`?& _all_keys`),
       and when `i_exact_keys = TRUE` checks `jsonb_array_length(partitioning -> 'keys') = cardinality(_all_keys)` (sound
       because `validation.is_partitioning_valid` enforces unique keys and 1-to-1 parity with `keysToValuesMap`).
-    - `i_search_text` requires at least 2 non-whitespace characters (avoiding single-character full-table scans) and
-      delegates `ILIKE` matching over `jsonb_each_text(partitioning -> 'keysToValuesMap')` to internal SQL helper
-      `runs._partitioning_matches_search_text` rather than raw JSON text so JSON punctuation does not cause false
-      matches.
+    - `i_search_text` requires at least 2 non-whitespace characters. Matching is exact per key name / value
+      (`jsonb_each_text` in internal SQL helper `runs._partitioning_matches_search_text`, so JSON punctuation cannot
+      cause false matches) and is index-assisted by a prefilter (`V1.0.0.1–3`): a trigram GIN index
+      (`partitionings_keys_to_values_text_trgm_idx`, `pg_trgm`) over the serialized
+      `(partitioning -> 'keysToValuesMap')::TEXT`. It accepts either the raw literal pattern or its **JSON-escaped**
+      form: strings and key names are escaped in the projection, while objects/arrays accepted by the existing DB
+      validator are rendered directly by `jsonb_each_text`. Any over-match is removed by the exact helper.
+    - Text searches construct SQL from fixed fragments and bind **all user values** with `EXECUTE ... USING`. Only
+      supplied filters are included, so text/key/author predicates remain indexable. Each call gets a fresh plan
+      rather than reusing a generic plan for a different request's selectivity. The planner can start from the text,
+      key, author or checkpoint index; no-text searches retain their static access paths. This trades a small planning
+      cost per text search for avoiding full scans caused by cached optional-filter ORs.
+    - Rare/no-match substring searches previously could scan and decompose a large candidate set. The prefilter avoids
+      that work when selective; broad matches and patterns with no extractable trigrams (including short or
+      punctuation-only literals) may still be expensive. `SearchPartitioningsPerformanceIntegrationTests` checks
+      actual stored-function buffer work for mixed filters under automatic, generic and custom plan-cache modes.
     - Migrations are additive (safe to deploy before server; concurrent index failure recovery is documented in each
-      DDL).
+      DDL). `V1.0.0.1` creates `pg_trgm` like `hstore`: the deploy role needs permission to create it (trusted since
+      PostgreSQL 13), or a DBA must preinstall it where the migration session's `search_path` finds it.
+      Rollback restores the `.14` function definition/owner/grants through a new migration; do not drop an in-use
+      function. The trigram index can then be dropped concurrently and the extension may stay.
 
 ---
 
