@@ -13,8 +13,6 @@
  * limitations under the License.
  */
 
--- CREATE OR REPLACE validates the new body with an EXECUTE check on the existing function, which the deploying role
--- may lack (V0.10.0.14 revoked it from PUBLIC and granted it to atum_user only), failing with "permission denied".
 -- Dropping and recreating makes the deploying role the owner of the new function; the owner and grants are
 -- restored at the end of this script, all within this migration's transaction.
 DROP FUNCTION IF EXISTS runs.search_partitionings(JSONB, BOOLEAN, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, BOOLEAN, INT, BIGINT);
