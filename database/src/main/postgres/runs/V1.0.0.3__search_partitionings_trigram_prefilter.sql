@@ -13,7 +13,11 @@
  * limitations under the License.
  */
 
-CREATE OR REPLACE FUNCTION runs.search_partitionings(
+-- Dropping and recreating makes the deploying role the owner of the new function; the owner and grants are
+-- restored at the end of this script, all within this migration's transaction.
+DROP FUNCTION IF EXISTS runs.search_partitionings(JSONB, BOOLEAN, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, BOOLEAN, INT, BIGINT);
+
+CREATE FUNCTION runs.search_partitionings(
     IN i_keys JSONB DEFAULT NULL,
     IN i_exact_keys BOOLEAN DEFAULT FALSE,
     IN i_author TEXT DEFAULT NULL,
